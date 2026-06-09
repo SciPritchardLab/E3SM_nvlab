@@ -7997,12 +7997,13 @@ Nickname for a specific NN input/output variable combination
 
 <entry id="cb_torch_model" type="char*256" category="mmf_nn_emulator"
        group="mmf_nn_emulator_nl" valid_values="" >
-absolute filepath for a torchscript model txt file
+absolute filepath for an exported ONNX model (.onnx file); the name is kept
+for backward compatibility with existing run scripts from the torchscript era
 </entry>
 
 <entry id="cb_use_cuda" type="logical" category="mmf_nn_emulator"
        group="mmf_nn_emulator_nl" valid_values="" >
-option to turn on CUDA for Ftorch inference
+option to run NN inference with the ONNX Runtime CUDA execution provider
 </entry>
 
 <entry id="cb_spinup_step" type="integer" category="mmf_nn_emulator"

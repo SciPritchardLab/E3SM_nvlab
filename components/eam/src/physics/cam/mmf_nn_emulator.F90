@@ -17,16 +17,20 @@ use string_utils,    only: to_lower
 use phys_grid,       only: get_lat_p, get_lon_p, get_rlat_p, get_rlon_p
 use perf_mod
 
-!-------- torch fortran --------
+!-------- ONNX Runtime coupling --------
+! Online NN inference goes through the in-tree ONNX Runtime bridge
+! (mmf_onnx_inference.F90 + ort_c_bridge.c under physics/crm/samxx),
+! replacing the earlier FTorch/torchscript coupling whose LibTorch builds
+! required CUDA toolkit versions incompatible with the YAKL version used
+! by E3SM-MMF (cudatoolkit 11.7).
 
-! use torch_ftn
-! use iso_fortran_env
-
-use ftorch, only : torch_model, torch_tensor, torch_kCPU, torch_kCUDA, torch_delete, &
-                      torch_tensor_from_array, torch_model_load, torch_model_forward
+#ifdef MMF_NN_EMULATOR
+use mmf_onnx_inference, only : onnx_model, onnx_model_load, &
+                               onnx_model_forward, onnx_errmsg_len
+#endif
 
 use, intrinsic :: iso_fortran_env, only : sp => real32
-!--------------------------------------
+!---------------------------------------
 
   implicit none
   save 
@@ -43,8 +47,8 @@ use, intrinsic :: iso_fortran_env, only : sp => real32
   logical :: cb_partial_coupling  = .false.
   character(len=fieldname_lenp2) :: cb_partial_coupling_vars(pflds)
   character(len=256) :: cb_nn_var_combo = 'v4' ! nickname for a specific NN in/out variable combination, currently support v2 or v4
-  character(len=256)    :: cb_torch_model   ! absolute filepath for a torchscript model txt file
-  logical :: cb_use_cuda = .true. ! use CUDA for ftorch inference
+  character(len=256)    :: cb_torch_model   ! absolute filepath for an exported ONNX model (.onnx file)
+  logical :: cb_use_cuda = .true. ! use the ONNX Runtime CUDA execution provider for inference
 
   ! option to mix the NN output with an SP prediction with customized partition scheduling
   !tendency sent to GCM grid would be: ratio * NN output + (1-ratio) * SP output
@@ -63,7 +67,9 @@ use, intrinsic :: iso_fortran_env, only : sp => real32
   logical :: cb_strato_water_constraint = .false. ! zero out cloud (qc and qi) above tropopause in the NN output
   real(r8) :: dtheta_thred = 10.0 ! threshold for determine the tropopause (currently is p<400hPa and dtheta/dz>dtheta_thred = 10K/km) 
 
-  type(torch_model) :: model
+#ifdef MMF_NN_EMULATOR
+  type(onnx_model) :: model
+#endif
 
   ! local
   logical :: cb_top_levels_zero_out = .true.
@@ -116,31 +122,17 @@ contains
    real(r8), pointer, dimension(:)   :: lhflx, shflx, taux, tauy ! (/pcols/)
    real(r8), pointer, dimension(:,:) :: ozone, ch4, n2o ! (/pcols,pver/)
 
-  !  type(torch_module) :: torch_mod
-  !  type(torch_tensor_wrap) :: input_tensors
-  !  type(torch_tensor) :: out_tensor
-  !  real(real32) :: input_torch(inputlength, pcols)
-  !  real(real32), pointer :: output_torch(:, :)
-
-   type(torch_tensor), dimension(1) :: in_tensors
-   type(torch_tensor), dimension(1) :: out_tensors
-
-  !  real(wp), dimension(:,:), allocatable, target :: input_torch
-  !  real(wp), dimension(:,:), allocatable, target :: output_torch
-   real(wp), target :: in_data(pcols, inputlength)
-   real(wp), target :: out_data(pcols, outputlength)
-   integer, parameter :: in_dims = 2
-   integer :: in_shape(2)
-   integer, parameter :: in_layout(2) = [1, 2]
-   integer, parameter :: out_dims = 2
-   integer :: out_shape(2)
-   integer, parameter :: out_layout(2) = [1, 2]
+   ! ONNX tensors are row-major, so the (features, batch) column-major
+   ! buffers below are exactly the row-major [batch, features] layout the
+   ! exported model expects.
+   real(wp), target :: in_data(inputlength, pcols)
+   real(wp), target :: out_data(outputlength, pcols)
+   integer :: nn_ierr
+   character(len=onnx_errmsg_len) :: nn_errmsg
 
    real(r8) :: math_pi
 
    math_pi = 3.14159265358979323846_r8
-   in_shape = [pcols, inputlength]
-   out_shape = [pcols, outputlength]
 
    ncol  = state%ncol
    call cnst_get_ind('CLDLIQ', ixcldliq)
@@ -361,48 +353,24 @@ select case (to_lower(trim(cb_nn_var_combo)))
 end select
 
 
-    ! do the torch inference    
-    ! input_torch(:,:) = 0.
-    ! do i=1,ncol
-    !   do k=1,inputlength
-    !     input_torch(k,i) = input(i,k)
-    !   end do
-    ! end do
-    ! !print *, "Creating input tensor"
-    ! call input_tensors%create
-    ! !print *, "Adding input data"
-    ! call input_tensors%add_array(input_torch)
-    ! call torch_mod(1)%forward(input_tensors, out_tensor, flags=module_use_inference_mode)
-    ! call out_tensor%to_array(output_torch)
-    ! do i=1, ncol
-    !   do k=1,outputlength
-    !     output(i,k) = output_torch(k,i)
-    !   end do
-    ! end do
-
-    ! inference with ftorch
+    ! inference with ONNX Runtime (CPU/CUDA choice was made at load time)
     in_data(:,:) = 0.
     do i=1,ncol
       do k=1,inputlength
-        in_data(i,k) = input(i,k)
+        in_data(k,i) = input(i,k)
       end do
     end do
 
     call t_startf ('nn_inference')
-    if (cb_use_cuda) then
-      call torch_tensor_from_array(in_tensors(1), in_data, in_layout, torch_kCUDA)
-    else
-      call torch_tensor_from_array(in_tensors(1), in_data, in_layout, torch_kCPU)
-    end if
-    !call torch_tensor_from_array(in_tensors(1), in_data, in_layout, torch_kCUDA)
-    !call torch_tensor_from_array(in_tensors(1), in_data, in_layout, torch_kCUDA)
-    call torch_tensor_from_array(out_tensors(1), out_data, out_layout, torch_kCPU)
-    call torch_model_forward(model, in_tensors, out_tensors)
+    call onnx_model_forward(model, in_data, out_data, nn_ierr, nn_errmsg)
     call t_stopf ('nn_inference')
+    if (nn_ierr /= 0) then
+      call endrun('mmf_nn_emulator neural_net: ONNX inference failed: '//trim(nn_errmsg))
+    end if
 
     do i=1, ncol
       do k=1,outputlength
-        output(i,k) = out_data(i,k)
+        output(i,k) = out_data(k,i)
       end do
     end do
 
@@ -546,19 +514,23 @@ end subroutine neural_net
 
     implicit none
 
-    integer :: i, k
+    integer :: nn_ierr
+    character(len=onnx_errmsg_len) :: nn_errmsg
 
-    ! allocate(torch_mod (1))
-    ! call torch_mod(1)%load(trim(cb_torch_model), 0) !0 is not using gpu, for now just use cpu for NN inference
-    !call torch_mod(1)%load(trim(cb_torch_model), module_use_device) will use gpu if available
-    if (cb_use_cuda) then
-      call torch_model_load(model, trim(cb_torch_model), torch_kCUDA)
-    else
-      call torch_model_load(model, trim(cb_torch_model), torch_kCPU)
+    ! Each MPI rank creates its own ONNX Runtime session. With the CUDA
+    ! execution provider, device 0 is correct as long as the job binds one
+    ! GPU per rank (e.g. srun --gpus-per-task=1 as on Perlmutter).
+    call onnx_model_load(model, trim(cb_torch_model), cb_use_cuda, 0, &
+                         nn_ierr, nn_errmsg)
+    if (nn_ierr /= 0) then
+      call endrun('mmf_nn_emulator init_neural_net: failed to load ONNX model '// &
+                  trim(cb_torch_model)//': '//trim(nn_errmsg))
     end if
-    ! call torch_model_load(model, trim(cb_torch_model), torch_kCUDA)
-    !call torch_model_load(model, trim(cb_torch_model), torch_kCUDA)
-    
+    if (masterproc) then
+      write(iulog,*) 'MMF_NN_EMULATOR: loaded ONNX model ', trim(cb_torch_model)
+      write(iulog,*) 'MMF_NN_EMULATOR: cb_use_cuda = ', cb_use_cuda
+    end if
+
   ! add diagnostic output fileds
   call addfld ('TROP_IND',horiz_only,   'A', '1', 'lev index for tropopause')
 

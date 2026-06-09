@@ -1,0 +1,4 @@
+build/
+*.onnx
+test_input.txt
+test_output_expected.txt

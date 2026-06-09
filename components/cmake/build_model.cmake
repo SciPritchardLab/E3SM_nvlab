@@ -113,8 +113,12 @@ macro(build_model COMP_CLASS COMP_NAME)
       # Build the static samxx library
       add_subdirectory(${SAMXX_HOME} ${SAMXX_BIN})
       # Add samxx F90 files to the main E3SM build
+      # (mmf_onnx_inference.F90 provides the ONNX Runtime bridge module used
+      # by mmf_nn_emulator.F90; it is pure iso_c_binding interfaces and is
+      # harmless when MMF_NN_EMULATOR is not defined)
       set(SOURCES ${SOURCES} cmake/atm/../../eam/src/physics/crm/samxx/cpp_interface_mod.F90
                              cmake/atm/../../eam/src/physics/crm/samxx/params.F90
+                             cmake/atm/../../eam/src/physics/crm/samxx/mmf_onnx_inference.F90
                              cmake/atm/../../eam/src/physics/crm/crm_ecpp_output_module.F90 )
     endif()
 
